@@ -131,6 +131,7 @@ const DEFAULTS = {
   theme: 'auto', onPaste: 'play', crossfade: 0, effects: !isIOS && !IN_APP, normalize: false,
   eq: [0, 0, 0, 0, 0], eqPreset: 'Flat', volume: 0.8, muted: false, speed: 1,
   resume: true, shuffle: false, repeat: 'off', lite: IN_APP,
+  autoSave: IN_APP, autoRemove: true, saveFormat: 'mp3',
 };
 const settings = Object.assign({}, DEFAULTS, load('settings') || {});
 const saveSettings = () => store('settings', settings);
@@ -276,6 +277,7 @@ async function playIndex(i, { autoplay = true, startAt = 0 } = {}) {
   if (i < 0 || i >= P.queue.length) return;
   const token = ++P.token;
   P.index = i; P.crossfading = false; P.counted = false; P.resumeAt = 0;
+  processPendingSaved();
   const t = P.queue[i];
   stopFades();
   const other = 1 - active;
@@ -1075,6 +1077,7 @@ function trackMenu(t, ctx = {}) {
     { label: 'Add to playlist', icon: 'plus', sub: playlistSub([t]) },
     { label: t.liked ? 'Remove from Liked songs' : 'Add to Liked songs', icon: 'heart', action: () => toggleLike(t) },
     { sep: true },
+    ...(canSave() && !onPhone(t) ? [{ label: settings.autoRemove ? 'Save to phone & remove from library' : 'Save to phone', icon: 'phone', action: () => saveToPhone([t]) }] : []),
     { label: 'Download', icon: 'download', sub: () => downloadSub(t) },
     { label: 'Edit / trim song', icon: 'scissors', action: () => { location.hash = `#/edit/${encodeURIComponent(t.id)}`; } },
     { label: 'Combine with other songs', icon: 'merge', action: () => { location.hash = `#/combine?ids=${encodeURIComponent(t.id)}`; } },
@@ -1096,6 +1099,94 @@ function trackMenu(t, ctx = {}) {
   return items;
 }
 
+/* ================================================================ saving to the phone */
+// Pasted songs are saved into the phone's Music/AK Music Player folder (one at a time, by the app).
+// Then they leave the library: they're under "On this phone" and in every music app. A song that's
+// playing (or waiting in the queue) leaves after it has played. Songs in playlists stay in them,
+// now playing the copy on the phone. The app's own copy is deleted either way, to free space.
+const SAVE = { waiting: new Map(), toast: null };
+let pendingSaved = load('pendingSaved') || [];        // [{id, path}] saved while playing or queued
+const canSave = () => IN_APP && typeof AKA.saveSong === 'function';
+const onPhone = t => !!t && (t.platform === 'Phone' || /^file:/.test(t.source_url || ''));
+function saveFormat() {
+  const ok = formatsAvailable().map(f => f[0]);
+  return ok.includes(settings.saveFormat) ? settings.saveFormat : ok.includes('mp3') ? 'mp3' : 'original';
+}
+async function saveToPhone(tracks, { auto = false } = {}) {
+  if (!canSave()) return;
+  const fmt = saveFormat();
+  const list = tracks.filter(t => t && !SAVE.waiting.has(t.id));
+  list.forEach(t => SAVE.waiting.set(t.id, t));
+  showSaving();
+  for (const t of list) {
+    let info;
+    try { info = await api(`/tracks/${encodeURIComponent(t.id)}/save-info?format=${fmt}`); }
+    catch (e) { SAVE.waiting.delete(t.id); if (!auto) toast(e.message, { error: true }); continue; }
+    if (info.on_phone) { SAVE.waiting.delete(t.id); if (!auto) toast(`“${t.title}” is already on your phone`); continue; }
+    if (!SAVE.waiting.has(t.id)) continue;                                           // "Stop" was pressed
+    if (info.already) { await akSaved(t.id, true, info.already, '', true); continue; }   // saved before: no second copy
+    try { AKA.saveSong(t.id, new URL(`/api/tracks/${encodeURIComponent(t.id)}/download?format=${fmt}`, location.href).href, info.filename); }
+    catch (e) { SAVE.waiting.delete(t.id); toast(e.message, { error: true }); }
+  }
+  showSaving();
+}
+function showSaving() {
+  SAVE.toast?.remove(); SAVE.toast = null;
+  const n = SAVE.waiting.size;
+  if (!n) return;
+  const what = n === 1 ? `“${esc([...SAVE.waiting.values()][0].title || 'song')}”` : `${n} songs`;
+  SAVE.toast = toast(`<span class="spinner"></span> Saving ${what} to your phone…`, { sticky: true, html: true,
+    action: ['Stop', () => { try { AKA.cancelSaves(); } catch { } SAVE.waiting.clear(); SAVE.toast = null; toast('Stopped saving'); }] });
+}
+const inPlay = id => P.queue.some((t, i) => t.id === id && i >= P.index);    // playing now or still to come
+window.akSaved = async (id, ok, path, err, already = false) => {
+  const t = SAVE.waiting.get(id) || { id, title: 'the song' };
+  SAVE.waiting.delete(id);
+  showSaving();
+  if (!ok) {
+    if (err !== 'stopped') {
+      toast(`Couldn't save “${t.title}” to your phone: ${err}`, { error: true, ms: 7000 });
+      api('/problems', { method: 'POST', body: { where: 'save to phone', message: err || 'failed', song: t.title } }).catch(() => { });
+    }
+    return;
+  }
+  const where = already ? `“${t.title}” is already in Music/AK Music Player` : `Saved “${t.title}” to Music/AK Music Player`;
+  if (inPlay(id)) {
+    pendingSaved = pendingSaved.filter(x => x.id !== id).concat({ id, path });
+    store('pendingSaved', pendingSaved);
+    toast(where + (settings.autoRemove ? '. It leaves the library after it has played.' : ''), { ms: 4500 });
+    return;
+  }
+  const r = await finishSaved(id, path);
+  if (r) toast(where + (r.kept ? (r.in_playlist && settings.autoRemove ? '. It stays in its playlist.' : '') : '. Removed from the library: it\'s under On this phone.'), { ms: 4500 });
+};
+async function finishSaved(id, path) {
+  try {
+    const r = await api(`/tracks/${encodeURIComponent(id)}/saved-to-phone`, { method: 'POST', body: { path, remove: !!settings.autoRemove } });
+    for (const q of [P.queue, P.original]) {
+      if (!q) continue;
+      for (let i = q.length - 1; i >= 0; i--) {
+        if (q[i].id !== id) continue;
+        if (r.track) q[i] = r.track;
+        else if (q !== P.queue || i !== P.index) { q.splice(i, 1); if (q === P.queue && i < P.index) P.index--; }
+      }
+    }
+    saveSession();
+    PH.items = null; cbPhoneItems = null;            // the phone list has a new song
+    if (['home', 'library', 'liked', 'playlist', 'phone', 'search'].includes(currentRoute().name)) route();
+    return r;
+  } catch (e) {
+    if (!/not found/i.test(e.message)) toast(`Saved, but couldn't tidy the library: ${e.message}`, { error: true });
+    return null;
+  }
+}
+function processPendingSaved() {
+  if (!pendingSaved.length) return;
+  const later = [];
+  for (const x of pendingSaved) inPlay(x.id) ? later.push(x) : finishSaved(x.id, x.path);
+  pendingSaved = later; store('pendingSaved', later);
+}
+
 /* ================================================================ adding links & files */
 async function addLink(raw, { mode = settings.onPaste, playlistId } = {}) {
   if (!(raw || '').trim()) return;
@@ -1108,6 +1199,7 @@ async function addLink(raw, { mode = settings.onPaste, playlistId } = {}) {
     const r = await api('/add', { method: 'POST', body: { url, playlist_id: playlistId || null } });
     $$('[data-paste] input.link-in').forEach(i => { i.value = ''; });
     const n = r.tracks.length;
+    if (settings.autoSave && canSave()) saveToPhone(r.tracks, { auto: true });
     if (r.playlist) {
       await refreshPlaylists();
       toast(`Saved playlist “${r.playlist.name}” with ${r.playlist.track_count} songs` + (musicApp ? '. Each song is found on YouTube when you play it.' : ''), { ms: musicApp ? 6000 : 3800 });
@@ -1382,6 +1474,7 @@ function playlistMenu(p, anchor) {
     { label: 'Play', icon: 'play', action: () => playList(p.tracks, 0, { from: p.name, shuffle: false }) },
     { label: 'Add to queue', icon: 'queue', action: () => addToQueue(p.tracks) },
     { label: 'Download as zip', icon: 'download', sub: () => formatsAvailable().map(([f, l]) => ({ label: l, icon: 'download', action: () => downloadPlaylist(p, f) })) },
+    ...(canSave() ? [{ label: 'Save all songs to phone', icon: 'phone', action: () => saveToPhone(p.tracks.filter(t => !onPhone(t))) }] : []),
     { sep: true },
     { label: 'Edit name & description', icon: 'edit', action: async () => {
       const v = await formModal({ title: 'Edit playlist', fields: [
@@ -2114,6 +2207,12 @@ async function viewSettings() {
   return `<div class="view-head"><div><h1>Settings</h1></div></div><div class="settings">
     <section><h2>Appearance</h2><div class="chips">${opt('theme', 'auto', 'Match my device')}${opt('theme', 'dark', 'Dark')}${opt('theme', 'light', 'Light')}</div></section>
     <section><h2>When I paste a link</h2><div class="chips">${opt('onPaste', 'play', 'Play it now')}${opt('onPaste', 'queue', 'Add it to the queue')}${opt('onPaste', 'save', 'Just save it')}</div></section>
+    ${canSave() ? `<section><h2>Save to phone</h2>
+      <label class="switch"><span>Save songs to my phone automatically<small>Every song you paste is saved to Music/AK Music Player, so it plays in any music app, even offline.</small></span><input type="checkbox" id="autoSaveToggle" ${settings.autoSave ? 'checked' : ''}></label>
+      <label class="switch"><span>Then remove them from the library<small>Saved songs leave the library and the app's own copy is deleted (no double storage). Find them under On this phone. Songs in your playlists stay in them.</small></span><input type="checkbox" id="autoRemoveToggle" ${settings.autoRemove ? 'checked' : ''}></label>
+      <div class="lbl">Save as</div>
+      <div class="chips">${formatsAvailable().filter(([f]) => f !== 'flac').map(([f, l]) => opt('saveFormat', f, f === 'original' ? 'Original (fastest)' : l.split(' (')[0])).join('')}</div>
+      <p class="hint">A song that's playing leaves the library after it has played. Pasting a song that's already saved doesn't save a second copy.</p></section>` : ''}
     ${IN_APP ? accountsHTML() : ''}
     <section><h2>Playback</h2>
       <div class="field"><div class="lbl">Crossfade <span id="cfVal">${settings.crossfade ? settings.crossfade + ' s' : 'Off'}</span></div>
@@ -2167,6 +2266,8 @@ afterRender.settings = () => {
     settings.effects = e.target.checked; saveSettings();
     toast('Reload the app to apply', { action: ['Reload', () => { saveSession(); location.reload(); }] });
   });
+  $('#autoSaveToggle')?.addEventListener('change', e => { settings.autoSave = e.target.checked; saveSettings(); });
+  $('#autoRemoveToggle')?.addEventListener('change', e => { settings.autoRemove = e.target.checked; saveSettings(); route(); });
   $('#liteToggle')?.addEventListener('change', e => {
     settings.lite = e.target.checked; saveSettings();
     document.body.classList.toggle('lite', settings.lite);
@@ -2453,6 +2554,7 @@ hydrate();
 setPlaying(false);
 document.body.classList.toggle('lite', !!settings.lite);
 const session = restoreSession();
+processPendingSaved();
 refreshPlaylists().then(route);
 // Android closed the player screen to free memory (or the app crashed): carry on where the music was
 function resumeAfterRestart() {

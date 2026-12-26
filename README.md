@@ -65,7 +65,15 @@ Everything runs on your phone. Install the app and start playing: no computer an
 | **Always up to date** | The app updates its downloader by itself once a day, so it keeps working when sites change |
 | **Looks** | Dark and light themes, spinning-record player with a live visualizer |
 
-## What's new in 3.0.0 (final version)
+## What's new in 3.1.0
+
+- **Pasted songs are saved to your phone automatically.** Every song you paste is saved into **Music/AK Music Player** (MP3 by default), so it plays in any music app, even offline.
+- **Then it leaves the library by itself.** Once a song is saved, it's removed from the library and the app's own copy is deleted, so nothing is stored twice. Find it under **On this phone**. A song that's playing is removed after it has played; songs in your playlists stay in them (now playing the copy on the phone).
+- **No duplicates:** pasting a song that's already saved doesn't save it again.
+- **Save to phone** in every song's menu, and **Save all songs to phone** in every playlist's menu.
+- **Settings → Save to phone:** switch automatic saving on or off, choose whether saved songs leave the library, and pick the format (MP3, M4A or Original, the fastest). A **Stop** button appears while songs are saving.
+
+## What's new in 3.0.0
 
 - **Long songs and mixes (1–2+ hours) play in seconds.** Songs longer than 10 minutes stream straight from the site instead of downloading 100+ MB first; seeking works and nothing big is stored on the phone. A YouTube link to a song inside a "Mix" adds just that song.
 - **No more crashes when the phone runs low on memory:** if Android stops the player screen, the app rebuilds it and carries on playing where it was. If the app ever does close, **Settings → Recent problems** shows why.

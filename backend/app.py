@@ -96,7 +96,7 @@ MP3_BITRATE = os.environ.get("AK_MP3_BITRATE", "320k")
 ON_ANDROID = os.environ.get("AK_PLATFORM") == "android"   # running inside the Android app
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
 HAS_FFPROBE = shutil.which("ffprobe") is not None
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
 
 AUDIO_TYPES = {
@@ -149,6 +149,13 @@ CREATE TABLE IF NOT EXISTS history (
 );
 CREATE INDEX IF NOT EXISTS idx_history_time ON history(played_at DESC);
 CREATE INDEX IF NOT EXISTS idx_pt_pos ON playlist_tracks(playlist_id, position);
+CREATE TABLE IF NOT EXISTS saved (            -- songs saved to the phone's Music folder, by their link
+    source_url TEXT PRIMARY KEY,
+    path TEXT NOT NULL,
+    title TEXT,
+    artist TEXT,
+    saved_at REAL
+);
 """
 
 
@@ -1335,25 +1342,108 @@ def replace_original(tid: str, body: ReplaceIn):
         old = con.execute("SELECT * FROM tracks WHERE id=?", (body.original_id,)).fetchone()
         if not new or not old:
             raise HTTPException(404, "Track not found")
-        con.execute("""UPDATE tracks SET liked=?, liked_at=?, play_count=play_count+?, last_played=COALESCE(?, last_played)
-                       WHERE id=?""", (old["liked"], old["liked_at"], old["play_count"] or 0, old["last_played"], tid))
-        for r in con.execute("SELECT playlist_id FROM playlist_tracks WHERE track_id=?", (old["id"],)).fetchall():
-            has_new = con.execute("SELECT 1 FROM playlist_tracks WHERE playlist_id=? AND track_id=?",
-                                  (r["playlist_id"], tid)).fetchone()
-            if has_new:
-                con.execute("DELETE FROM playlist_tracks WHERE playlist_id=? AND track_id=?", (r["playlist_id"], old["id"]))
-            else:
-                con.execute("UPDATE playlist_tracks SET track_id=? WHERE playlist_id=? AND track_id=?",
-                            (tid, r["playlist_id"], old["id"]))
-        con.execute("UPDATE history SET track_id=? WHERE track_id=?", (tid, old["id"]))
-        con.execute("DELETE FROM tracks WHERE id=?", (old["id"],))
+        _take_place(con, old, tid)
         phone_path = old["file"] if old["file"] and os.path.isabs(old["file"]) else None
-    for folder in (AUDIO_DIR, COVER_DIR, EXPORT_DIR):        # the app's own copies only
-        for f in folder.glob(f"{old['id']}.*"):
-            f.unlink(missing_ok=True)
-    for f in WAVE_DIR.glob(f"{old['id']}-*.json"):
-        f.unlink(missing_ok=True)
+    _remove_own_copies(old["id"])
     return {"track": get_track(tid), "phone_path": phone_path, "original_ext": Path(old["file"] or "").suffix.lower()}
+
+
+def _take_place(con, old, tid: str):
+    """Track `tid` takes `old`'s place: likes, plays, history and playlist spots move over; `old` is removed."""
+    con.execute("""UPDATE tracks SET liked=?, liked_at=?, play_count=play_count+?, last_played=COALESCE(?, last_played)
+                   WHERE id=?""", (old["liked"], old["liked_at"], old["play_count"] or 0, old["last_played"], tid))
+    for r in con.execute("SELECT playlist_id FROM playlist_tracks WHERE track_id=?", (old["id"],)).fetchall():
+        has_new = con.execute("SELECT 1 FROM playlist_tracks WHERE playlist_id=? AND track_id=?",
+                              (r["playlist_id"], tid)).fetchone()
+        if has_new:
+            con.execute("DELETE FROM playlist_tracks WHERE playlist_id=? AND track_id=?", (r["playlist_id"], old["id"]))
+        else:
+            con.execute("UPDATE playlist_tracks SET track_id=? WHERE playlist_id=? AND track_id=?",
+                        (tid, r["playlist_id"], old["id"]))
+    con.execute("UPDATE history SET track_id=? WHERE track_id=?", (tid, old["id"]))
+    con.execute("DELETE FROM tracks WHERE id=?", (old["id"],))
+
+
+def _remove_own_copies(tid: str):
+    for folder in (AUDIO_DIR, COVER_DIR, EXPORT_DIR):        # the app's own copies only, never the phone's
+        for f in folder.glob(f"{tid}.*"):
+            f.unlink(missing_ok=True)
+    for f in WAVE_DIR.glob(f"{tid}-*.json"):
+        f.unlink(missing_ok=True)
+
+
+# ---------------------------------------------------------------- saving songs to the phone
+def _save_name(t) -> str:
+    name = f"{t['artist']} - {t['title']}" if t["artist"] and t["artist"].lower() not in (t["title"] or "").lower() else (t["title"] or "Song")
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", name)
+    return re.sub(r"\s+", " ", name).strip()[:120] or "Song"
+
+
+@app.get("/api/tracks/{tid}/save-info")
+def save_info(tid: str, format: str = "mp3"):
+    """What to call the saved file, and whether this song (same link) is already saved on the phone."""
+    t = _row(tid)
+    if t["file"] and os.path.isabs(t["file"]):
+        return {"filename": "", "already": t["file"] if os.path.exists(t["file"]) else None, "on_phone": True}
+    with db() as con:
+        s = con.execute("SELECT path FROM saved WHERE source_url=?", (t["source_url"],)).fetchone()
+    already = s["path"] if s and os.path.exists(s["path"]) else None
+    ext = {"mp3": ".mp3", "m4a": ".m4a", "flac": ".flac"}.get(format)
+    if not ext or not HAS_FFMPEG:                      # the original file, as it came
+        f = find_audio(tid)
+        ext = f.suffix if f else (".m4a" if t["source_url"].startswith(("http", MUSIC_SEARCH)) else ".mp3")
+    return {"filename": _save_name(t) + ext, "already": already, "on_phone": False}
+
+
+class SavedIn(BaseModel):
+    path: str
+    remove: bool = True
+
+
+@app.post("/api/tracks/{tid}/saved-to-phone")
+def saved_to_phone(tid: str, body: SavedIn):
+    """A song was saved into the phone's Music folder. The app's own copy is deleted to free space, and:
+    - remove=True: the song leaves the library (it's now under "On this phone"). Songs in a playlist stay in
+      the playlist, now playing the phone's copy;
+    - remove=False: the library keeps it, now playing the phone's copy."""
+    p = _check_device_path(body.path)
+    with db() as con:
+        t = con.execute("SELECT * FROM tracks WHERE id=?", (tid,)).fetchone()
+        if not t:
+            raise HTTPException(404, "Track not found")
+        con.execute("INSERT OR REPLACE INTO saved (source_url, path, title, artist, saved_at) VALUES (?,?,?,?,?)",
+                    (t["source_url"], str(p), t["title"], t["artist"], time.time()))
+        in_playlist = con.execute("SELECT COUNT(*) FROM playlist_tracks WHERE track_id=?", (tid,)).fetchone()[0]
+        keep = not body.remove or in_playlist > 0
+        new = None
+        if keep:
+            nid = _device_id(str(p))
+            if nid != tid:
+                if not con.execute("SELECT 1 FROM tracks WHERE id=?", (nid,)).fetchone():
+                    con.execute("""INSERT INTO tracks (id, source_url, platform, title, artist, album, duration, thumbnail,
+                                   status, file, added_at) VALUES (?,?,?,?,?,?,?,?,'ready',?,?)""",
+                                (nid, "file://" + str(p), "Phone", t["title"], t["artist"], t["album"], t["duration"],
+                                 t["thumbnail"], str(p), t["added_at"] or time.time()))
+                    cov = _cover_path(tid)
+                    if cov:
+                        shutil.copyfile(cov, COVER_DIR / f"{nid}{cov.suffix}")
+                _take_place(con, t, nid)
+            new = nid
+        else:
+            con.execute("DELETE FROM tracks WHERE id=?", (tid,))
+    _streams.pop(tid, None)
+    if new != tid:
+        _remove_own_copies(tid)
+    return {"removed": tid, "kept": keep, "in_playlist": in_playlist > 0, "track": get_track(new) if new else None}
+
+
+@app.get("/api/saved")
+def saved_list():
+    with db() as con:
+        rows = [dict(r) for r in con.execute("SELECT * FROM saved ORDER BY saved_at DESC LIMIT 500")]
+    for r in rows:
+        r["exists"] = os.path.exists(r["path"])
+    return rows
 
 
 class ProblemIn(BaseModel):

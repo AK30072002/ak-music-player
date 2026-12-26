@@ -57,7 +57,7 @@ import java.util.regex.Pattern;
  */
 public class MainActivity extends Activity {
 
-    public static final String VERSION = "3.0.0";
+    public static final String VERSION = "3.1.0";
     static final String LOADING_URL = "file:///android_asset/loading.html";
 
     private static final int REQ_FILE = 11;
@@ -723,6 +723,22 @@ public class MainActivity extends Activity {
                     MainActivity.this.download(url, name);
                 }
             });
+        }
+
+        /** Save a song into Music/AK Music Player; the page hears back through window.akSaved. */
+        @JavascriptInterface
+        public void saveSong(String id, String url, String name) {
+            Saver.save(MainActivity.this, id, url, name);
+        }
+
+        @JavascriptInterface
+        public void cancelSaves() {
+            Saver.cancelAll();
+        }
+
+        @JavascriptInterface
+        public int savingCount() {
+            return Saver.pending();
         }
 
         @JavascriptInterface
