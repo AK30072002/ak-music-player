@@ -57,7 +57,7 @@ import java.util.regex.Pattern;
  */
 public class MainActivity extends Activity {
 
-    public static final String VERSION = "3.1.0";
+    public static final String VERSION = "3.2.0";
     static final String LOADING_URL = "file:///android_asset/loading.html";
 
     private static final int REQ_FILE = 11;
@@ -151,24 +151,83 @@ public class MainActivity extends Activity {
 
     /** Android stopped the player screen (low memory) or it crashed: build it again and carry on playing. */
     void restartWebView(boolean crashed) {
+        restartWebView(crashed ? "The player screen crashed and was restarted automatically."
+                : "Android stopped the player screen to free memory; it was restarted automatically.", false);
+    }
+
+    /** Builds the player screen again (a fresh renderer); play=true starts the music where it was. */
+    void restartWebView(String why, boolean play) {
         long now = SystemClock.elapsedRealtime();
         boolean looping = restarts[0] != 0 && now - restarts[0] < 60000;     // 3 restarts within a minute
         System.arraycopy(restarts, 1, restarts, 0, restarts.length - 1);
         restarts[restarts.length - 1] = now;
-        AKApp.record(this, "[restart]" + (crashed ? "The player screen crashed and was restarted automatically."
-                : "Android stopped the player screen to free memory; it was restarted automatically."));
+        AKApp.record(this, "[restart]" + why);
+        WebView old = web;
+        web = null;                       // (so onRenderProcessGone for the old screen just cleans it up)
         try {
-            if (web != null) {
-                ViewGroup parent = (ViewGroup) web.getParent();
-                if (parent != null) parent.removeView(web);
-                web.destroy();
+            if (old != null) {
+                ViewGroup parent = (ViewGroup) old.getParent();
+                if (parent != null) parent.removeView(old);
+                // a renderer that Android froze in the background must really go, or the new screen reuses it
+                if (Build.VERSION.SDK_INT >= 29 && old.getWebViewRenderProcess() != null) {
+                    old.getWebViewRenderProcess().terminate();
+                }
+                old.destroy();
             }
         } catch (Throwable ignored) {
         }
         web = buildWebView();
         setContentView(web);
-        if (base != null) web.loadUrl(base + "/" + (looping ? "" : "?resume=1"));
+        if (base != null) web.loadUrl(base + "/" + (looping ? "" : play ? "?resume=1&play=1" : "?resume=1"));
         else web.loadUrl(LOADING_URL);
+    }
+
+    // ------------------------------------------------------------------ commands from the notification
+    static volatile boolean jsPlaying = false;     // what the page last said
+    private long commandSeq;
+    private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+
+    /**
+     * Play / pause / next from the notification, lock screen or headset. If Play is pressed and the player
+     * screen doesn't answer (Android froze or dropped it while the music was paused in the background),
+     * the screen is rebuilt and starts playing where it was.
+     */
+    static void command(final String cmd) {
+        final MainActivity a = current.get();
+        if (a == null) return;
+        a.runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                a.sendCommand(cmd);
+            }
+        });
+    }
+
+    void sendCommand(String cmd) {
+        if (isDestroyed()) return;
+        final boolean wantsPlay = "play".equals(cmd) || ("toggle".equals(cmd) && !jsPlaying);
+        final long seq = ++commandSeq;
+        final boolean[] answered = {false};
+        if (web != null) {
+            try {
+                web.evaluateJavascript("window.akCommand && window.akCommand('" + cmd + "'); 'ok'",
+                        new android.webkit.ValueCallback<String>() {
+                            @Override
+                            public void onReceiveValue(String v) {
+                                answered[0] = true;
+                            }
+                        });
+            } catch (Throwable ignored) {
+            }
+        }
+        if (!wantsPlay) return;
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (answered[0] || seq != commandSeq || isDestroyed() || base == null) return;
+                restartWebView("Play was pressed but the player didn't answer (Android had frozen it in the background), so it was woken up.", true);
+            }
+        }, 3500);
     }
 
     @Override
@@ -695,6 +754,7 @@ public class MainActivity extends Activity {
             try {
                 JSONObject o = new JSONObject(json);
                 boolean playing = o.optBoolean("playing");
+                jsPlaying = playing;
                 Intent i = new Intent(MainActivity.this, PlaybackService.class);
                 i.setAction(PlaybackService.ACTION_UPDATE);
                 i.putExtra("title", o.optString("title"));

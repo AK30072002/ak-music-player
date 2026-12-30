@@ -96,7 +96,7 @@ MP3_BITRATE = os.environ.get("AK_MP3_BITRATE", "320k")
 ON_ANDROID = os.environ.get("AK_PLATFORM") == "android"   # running inside the Android app
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
 HAS_FFPROBE = shutil.which("ffprobe") is not None
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
 
 AUDIO_TYPES = {
@@ -154,7 +154,8 @@ CREATE TABLE IF NOT EXISTS saved (            -- songs saved to the phone's Musi
     path TEXT NOT NULL,
     title TEXT,
     artist TEXT,
-    saved_at REAL
+    saved_at REAL,
+    old_id TEXT                               -- the library song it was (it can still play by that id)
 );
 """
 
@@ -174,6 +175,9 @@ def db():
 with db() as _c:
     _c.execute("PRAGMA journal_mode = WAL")
     _c.executescript(SCHEMA)
+    if "old_id" not in [r[1] for r in _c.execute("PRAGMA table_info(saved)")]:     # 3.1.0 databases
+        _c.execute("ALTER TABLE saved ADD COLUMN old_id TEXT")
+    _c.execute("CREATE INDEX IF NOT EXISTS idx_saved_old ON saved(old_id)")
 
 
 def dump(model) -> dict:
@@ -928,8 +932,21 @@ def trim_cache(keep: Optional[str] = None, limit_mb: Optional[int] = None) -> in
 
 
 def clean_temp(max_age: float = 86400):
-    """Leftovers: converted downloads older than a day, half-finished downloads from a closed app."""
+    """Leftovers: converted downloads older than a day, half-finished downloads from a closed app, and the
+    app's copies of songs that were saved to the phone (kept only while they were playing)."""
     now = time.time()
+    try:
+        with db() as con:
+            ids = {r[0] for r in con.execute("SELECT id FROM tracks")}
+        for folder in (AUDIO_DIR, COVER_DIR):
+            for f in folder.iterdir():
+                tid = f.name.rsplit(".", 1)[0]
+                if f.is_file() and not f.name.startswith(".") and not ({tid, f.name.split(".")[0]} & ids) \
+                        and now - IN_USE.get(tid, 0) > 30 * 60:
+                    f.unlink(missing_ok=True)
+                    _streams.pop(tid, None)
+    except Exception:
+        pass
     for f in EXPORT_DIR.iterdir():
         try:
             if f.is_file() and now - f.stat().st_mtime > max_age:
@@ -1222,8 +1239,22 @@ def prepare(tid: str, full: bool = False):
 
 @app.get("/api/tracks/{tid}/audio")
 def audio(tid: str, request: Request):
-    t = _row(tid)
     IN_USE[tid] = time.time()
+    with db() as con:
+        t = con.execute("SELECT * FROM tracks WHERE id=?", (tid,)).fetchone()
+    if not t:                                     # saved to the phone and removed from the library
+        s = _saved_for(tid)
+        if not s:
+            raise HTTPException(404, "Track not found")
+        old = find_audio(tid)
+        if old:
+            return range_response(request, old, AUDIO_TYPES.get(old.suffix.lower(), "application/octet-stream"), cache=False)
+        if tid in _streams:
+            return stream_response(request, tid, _streams[tid])
+        p = Path(s["path"])
+        if not p.exists():
+            raise HTTPException(404, "This song was deleted from your phone")
+        return range_response(request, p, AUDIO_TYPES.get(p.suffix.lower(), "application/octet-stream"), cache=False)
     path = _local_audio(t)
     if not path and should_stream(t):
         st = None
@@ -1398,6 +1429,7 @@ def save_info(tid: str, format: str = "mp3"):
 class SavedIn(BaseModel):
     path: str
     remove: bool = True
+    playing: bool = False          # it's playing right now: keep the app's copy until it has finished
 
 
 @app.post("/api/tracks/{tid}/saved-to-phone")
@@ -1411,8 +1443,8 @@ def saved_to_phone(tid: str, body: SavedIn):
         t = con.execute("SELECT * FROM tracks WHERE id=?", (tid,)).fetchone()
         if not t:
             raise HTTPException(404, "Track not found")
-        con.execute("INSERT OR REPLACE INTO saved (source_url, path, title, artist, saved_at) VALUES (?,?,?,?,?)",
-                    (t["source_url"], str(p), t["title"], t["artist"], time.time()))
+        con.execute("INSERT OR REPLACE INTO saved (source_url, path, title, artist, saved_at, old_id) VALUES (?,?,?,?,?,?)",
+                    (t["source_url"], str(p), t["title"], t["artist"], time.time(), tid))
         in_playlist = con.execute("SELECT COUNT(*) FROM playlist_tracks WHERE track_id=?", (tid,)).fetchone()[0]
         keep = not body.remove or in_playlist > 0
         new = None
@@ -1431,10 +1463,18 @@ def saved_to_phone(tid: str, body: SavedIn):
             new = nid
         else:
             con.execute("DELETE FROM tracks WHERE id=?", (tid,))
-    _streams.pop(tid, None)
-    if new != tid:
+    if body.playing:
+        # the song leaves the library now; its file stays until it has played (cleaned up later)
+        IN_USE[tid] = time.time()
+    elif new != tid:
+        _streams.pop(tid, None)
         _remove_own_copies(tid)
     return {"removed": tid, "kept": keep, "in_playlist": in_playlist > 0, "track": get_track(new) if new else None}
+
+
+def _saved_for(tid: str):
+    with db() as con:
+        return con.execute("SELECT * FROM saved WHERE old_id=? ORDER BY saved_at DESC", (tid,)).fetchone()
 
 
 @app.get("/api/saved")
@@ -1511,7 +1551,8 @@ def clear_storage(keep: str = ""):
 def played(tid: str):
     now = time.time()
     with db() as con:
-        con.execute("UPDATE tracks SET play_count=play_count+1, last_played=? WHERE id=?", (now, tid))
+        if not con.execute("UPDATE tracks SET play_count=play_count+1, last_played=? WHERE id=?", (now, tid)).rowcount:
+            return {"ok": False}          # a song that was saved to the phone and left the library
         con.execute("INSERT INTO history (track_id, played_at) VALUES (?,?)", (tid, now))
     return {"ok": True}
 

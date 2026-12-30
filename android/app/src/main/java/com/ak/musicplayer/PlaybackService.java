@@ -174,7 +174,7 @@ public class PlaybackService extends Service {
     }
 
     private void send(String cmd) {
-        MainActivity.runJs("window.akCommand && window.akCommand('" + cmd + "')");
+        MainActivity.command(cmd);      // (wakes the player screen up if Android froze it)
     }
 
     private PendingIntent servicePI(String action, int code) {

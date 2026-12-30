@@ -65,6 +65,12 @@ Everything runs on your phone. Install the app and start playing: no computer an
 | **Always up to date** | The app updates its downloader by itself once a day, so it keeps working when sites change |
 | **Looks** | Dark and light themes, spinning-record player with a live visualizer |
 
+## What's new in 3.2.0
+
+- **Paste a link and press play:** it plays at once (in the background too), is saved as MP3 into **Music/AK Music Player** meanwhile, and leaves the library **as soon as it's saved**, while it keeps playing without a break.
+- **Play in the notification always works.** If Android froze or dropped the player while the music was paused in the background, pressing Play wakes it up and carries on where it was.
+- **Editing survives minimizing.** If Android closes the app while you're editing a song, it opens on the editor again with your trim marks, cuts and name.
+
 ## What's new in 3.1.0
 
 - **Pasted songs are saved to your phone automatically.** Every song you paste is saved into **Music/AK Music Player** (MP3 by default), so it plays in any music app, even offline.

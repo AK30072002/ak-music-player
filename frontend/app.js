@@ -336,7 +336,18 @@ function togglePlay() {
   const d = decks[active];
   const src = d.getAttribute('src') || '';
   if (!src || src.startsWith('data:')) return playIndex(P.index, { startAt: P.resumeAt });
-  if (d.paused) { initAudioGraph(); actx?.resume?.(); d.play().catch(() => { }); }
+  if (d.paused) {
+    initAudioGraph(); actx?.resume?.();
+    const at = d.currentTime, tok = P.token;
+    d.play().catch(err => {
+      if (err?.name !== 'AbortError' && P.token === tok) playIndex(P.index, { startAt: at });   // load it again
+    });
+    // pressed play (e.g. in the notification) but nothing moves: load the song again at the same spot
+    setTimeout(() => {
+      if (P.token === tok && decks[active] === d && !d.paused && Math.abs(d.currentTime - at) < 0.05 && d.readyState < 3)
+        playIndex(P.index, { startAt: at });
+    }, 9000);
+  }
   else { d.pause(); decks[1 - active].pause(); }
 }
 function seekTo(sec) {
@@ -565,7 +576,14 @@ function sleepMenu(anchor) {
 }
 
 /* ---------- session persistence */
+function savePage() {
+  // the page you're on, and the editor's marks: if Android closes the app in the background, it opens here again
+  const edit = ED ? { id: ED.t.id, start: ED.start, end: ED.end, cuts: ED.cuts, fi: ED.fi, fo: ED.fo,
+    title: $('#edTitle')?.value, replace: $('#edReplace')?.checked } : null;
+  store('page', { route: location.hash, at: Date.now(), edit });
+}
 function saveSession() {
+  savePage();
   if (!settings.resume) return;
   const strip = t => { const { error, ...rest } = t; return rest; };
   store('session', {
@@ -1138,7 +1156,6 @@ function showSaving() {
   SAVE.toast = toast(`<span class="spinner"></span> Saving ${what} to your phone…`, { sticky: true, html: true,
     action: ['Stop', () => { try { AKA.cancelSaves(); } catch { } SAVE.waiting.clear(); SAVE.toast = null; toast('Stopped saving'); }] });
 }
-const inPlay = id => P.queue.some((t, i) => t.id === id && i >= P.index);    // playing now or still to come
 window.akSaved = async (id, ok, path, err, already = false) => {
   const t = SAVE.waiting.get(id) || { id, title: 'the song' };
   SAVE.waiting.delete(id);
@@ -1151,25 +1168,18 @@ window.akSaved = async (id, ok, path, err, already = false) => {
     return;
   }
   const where = already ? `“${t.title}” is already in Music/AK Music Player` : `Saved “${t.title}” to Music/AK Music Player`;
-  if (inPlay(id)) {
-    pendingSaved = pendingSaved.filter(x => x.id !== id).concat({ id, path });
-    store('pendingSaved', pendingSaved);
-    toast(where + (settings.autoRemove ? '. It leaves the library after it has played.' : ''), { ms: 4500 });
-    return;
-  }
   const r = await finishSaved(id, path);
-  if (r) toast(where + (r.kept ? (r.in_playlist && settings.autoRemove ? '. It stays in its playlist.' : '') : '. Removed from the library: it\'s under On this phone.'), { ms: 4500 });
+  if (r) toast(where + (r.kept ? (r.in_playlist && settings.autoRemove ? '. It stays in its playlist.' : '')
+    : current()?.id === id ? '. Removed from the library; it keeps playing.' : '. Removed from the library: it\'s under On this phone.'), { ms: 4500 });
 };
 async function finishSaved(id, path) {
   try {
-    const r = await api(`/tracks/${encodeURIComponent(id)}/saved-to-phone`, { method: 'POST', body: { path, remove: !!settings.autoRemove } });
+    const playing = current()?.id === id;          // keeps playing without a break; leaves the library now
+    const r = await api(`/tracks/${encodeURIComponent(id)}/saved-to-phone`, { method: 'POST', body: { path, remove: !!settings.autoRemove, playing } });
+    // songs waiting in the queue keep their spot (they play the phone's copy); the one playing goes on as it is
     for (const q of [P.queue, P.original]) {
-      if (!q) continue;
-      for (let i = q.length - 1; i >= 0; i--) {
-        if (q[i].id !== id) continue;
-        if (r.track) q[i] = r.track;
-        else if (q !== P.queue || i !== P.index) { q.splice(i, 1); if (q === P.queue && i < P.index) P.index--; }
-      }
+      if (!q || !r.track) continue;
+      for (let i = 0; i < q.length; i++) if (q[i].id === id && !(q === P.queue && i === P.index)) q[i] = r.track;
     }
     saveSession();
     PH.items = null; cbPhoneItems = null;            // the phone list has a new song
@@ -1180,11 +1190,11 @@ async function finishSaved(id, path) {
     return null;
   }
 }
-function processPendingSaved() {
+function processPendingSaved() {                 // (3.1.0 kept a playing song until it had played)
   if (!pendingSaved.length) return;
-  const later = [];
-  for (const x of pendingSaved) inPlay(x.id) ? later.push(x) : finishSaved(x.id, x.path);
-  pendingSaved = later; store('pendingSaved', later);
+  const list = pendingSaved;
+  pendingSaved = []; store('pendingSaved', []);
+  for (const x of list) finishSaved(x.id, x.path);
 }
 
 /* ================================================================ adding links & files */
@@ -1655,6 +1665,15 @@ afterRender.edit = async r => {
   $('#waveMsg').hidden = true;
   ['#edStart', '#edEnd'].forEach(s => { $(s).min = 0; $(s).max = dur.toFixed(1); });
   $('#sumOrig').textContent = fmtPrecise(dur);
+  const back = window.akRestoredEdit && load('page')?.edit;
+  window.akRestoredEdit = false;
+  if (back && back.id === id) {                // the app was closed in the background while editing
+    Object.assign(ED, { start: back.start, end: back.end, cuts: back.cuts || [], fi: back.fi || 0, fo: back.fo || 0 });
+    edFix();
+    if (back.title && $('#edTitle')) $('#edTitle').value = back.title;
+    if ($('#edFi')) $('#edFi').value = ED.fi;
+    if ($('#edFo')) $('#edFo').value = ED.fo;
+  }
   edRenderCuts(); edSync(); edDraw();
 
   const a = ED.audio;
@@ -1687,7 +1706,7 @@ afterRender.edit = async r => {
     else if (el.id === 'edFi') ED.fi = +el.value;
     else if (el.id === 'edFo') ED.fo = +el.value;
     else return;
-    edSync(el); edDraw();
+    edSync(el); edDraw(); savePage();
   });
   box.addEventListener('change', e => {
     if (!ED) return;
@@ -2547,6 +2566,7 @@ if (IN_APP) document.body.classList.add('in-app');
 
 /* ================================================================ boot */
 addEventListener('hashchange', route);
+addEventListener('hashchange', savePage);
 applyTheme();
 renderVolume();
 renderModes();
@@ -2555,6 +2575,15 @@ setPlaying(false);
 document.body.classList.toggle('lite', !!settings.lite);
 const session = restoreSession();
 processPendingSaved();
+{
+  const pg = load('page');
+  const fresh = pg && Date.now() - (pg.at || 0) < 6 * 3600 * 1000;
+  // only unfinished work (editing / combining songs); otherwise the app opens at Home as usual
+  if (IN_APP && fresh && /^#\/edit\//.test(pg.route || '') && (!location.hash || location.hash === '#/')) {
+    history.replaceState(null, '', location.pathname + location.search + pg.route);
+    window.akRestoredEdit = true;
+  }
+}
 refreshPlaylists().then(route);
 // Android closed the player screen to free memory (or the app crashed): carry on where the music was
 function resumeAfterRestart() {
@@ -2564,14 +2593,15 @@ function resumeAfterRestart() {
   const qs = new URLSearchParams(location.search);
   if (qs.has('resume')) {
     history.replaceState(null, '', location.pathname + location.hash);
-    if (session?.playing) resumeAfterRestart();
+    if (session?.playing || qs.has('play')) resumeAfterRestart();   // play=1: Play was pressed in the notification
   }
   if (IN_APP) {
     let crash = '';
     try { crash = AKA.lastCrash?.() || ''; } catch { }
     if (crash.startsWith('[restart]')) {
       api('/problems', { method: 'POST', body: { where: 'player restarted', message: crash.slice(9) } }).catch(() => { });
-      if (session?.playing) toast('Your phone ran low on memory, so the player restarted. Your music carries on.', { ms: 6000 });
+      if (session?.playing || qs.has('play')) toast(/memory/.test(crash) ? 'Your phone ran low on memory, so the player restarted. Your music carries on.'
+        : 'The player was woken up by Android. Your music carries on.', { ms: 6000 });
     } else if (crash) {
       api('/problems', { method: 'POST', body: { where: 'app closed', message: crash } }).catch(() => { });
       toast('AK Music Player closed unexpectedly last time. Settings → Recent problems has the details.', { ms: 7000 });
